@@ -105,6 +105,7 @@ export const sessionsAPI = {
   update:          (id, data)     => api.patch(`/sessions/${id}`, data).then(getData),
   remove:          (id)           => api.delete(`/sessions/${id}`).then(getData),
   getSheet:        (id)           => api.get(`/sessions/${id}/sheet`).then(getData),
+  getHistory:      (id)           => api.get(`/sessions/${id}/history`).then(getData),
   submitAttendance:(id, records)  => api.post(`/sessions/${id}/attendance`, { records }).then(getData),
 };
 

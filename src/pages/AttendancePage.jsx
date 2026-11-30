@@ -555,19 +555,83 @@ function SessionsView({ month, group, onBack, onOpenSession }) {
 // Extracted from the inline .map() so React.memo can stop unrelated rows from
 // re-rendering while the teacher types a payment amount for one student —
 // previously every keystroke re-rendered the entire sheet (all rows).
+// ملخص حضور الطالب في الحصص السابقة من نفس الشهر (عرض فقط — بيعتمد على بيانات
+// Attendance الموجودة، ومفيش أي كتابة). الحصة غير المسجلة للطالب مش بتتحسب غياب.
+function StudentMonthSummary({ history, studentId }) {
+  if (history.loading) {
+    return <div className="flex items-center gap-2 text-xs text-muted-foreground py-1"><Loader2 className="h-3.5 w-3.5 animate-spin" />جاري التحميل...</div>;
+  }
+  if (history.error) {
+    return <p className="text-xs text-destructive py-1">تعذر تحميل سجل الحصص السابقة</p>;
+  }
+  const prev = history.sessions;
+  if (!prev.length) {
+    return <p className="text-xs text-muted-foreground py-1">دي أول حصة في هذا الشهر — لا توجد حصص سابقة</p>;
+  }
+  const rec = history.records[studentId] || {};
+  // الأحدث أولاً
+  const items = [...prev].reverse().map(s => ({ s, status: rec[s._id] || null }));
+  const present = items.filter(i => i.status === 'present').length;
+  const absent  = items.filter(i => i.status === 'absent').length;
+  const last    = items.find(i => i.status);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2 flex-wrap text-xs sm:text-sm">
+        <span className="font-bold text-muted-foreground">الحصص السابقة ({prev.length}):</span>
+        <span className="flex items-center gap-1 bg-green-500/10 text-green-600 rounded-lg px-2 py-0.5 font-bold"><Check className="h-3 w-3" />حضر {present}</span>
+        <span className="flex items-center gap-1 bg-red-500/10 text-red-600 rounded-lg px-2 py-0.5 font-bold"><X className="h-3 w-3" />غاب {absent}</span>
+        {!last && <span className="text-muted-foreground">لا يوجد سجل سابق للطالب</span>}
+        {last && (
+          <span className="text-muted-foreground">
+            آخر حصة مسجلة: <span className={`font-bold ${last.status === 'present' ? 'text-green-600' : 'text-red-600'}`}>{last.status === 'present' ? 'حضر' : 'غاب'}</span> ({last.s.name})
+          </span>
+        )}
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {items.map(({ s, status }) => (
+          <span
+            key={s._id}
+            title={`${s.name} — ${status === 'present' ? 'حضر' : status === 'absent' ? 'غاب' : 'غير مسجل'}`}
+            className={`inline-flex items-center gap-1 text-[11px] font-bold rounded-md px-2 py-1 border ${
+              status === 'present' ? 'bg-green-50 text-green-700 border-green-200'
+              : status === 'absent' ? 'bg-red-50 text-red-700 border-red-200'
+              : 'bg-muted/40 text-muted-foreground border-border'
+            }`}
+          >
+            {status === 'present' ? <Check className="h-3 w-3" /> : status === 'absent' ? <X className="h-3 w-3" /> : <span>—</span>}
+            <span className="max-w-[90px] truncate">{s.name}</span>
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 const AttendanceSheetRow = memo(function AttendanceSheetRow({
   row, index, busy, isPaying, payAmount,
   onMark, onPayAmountChange, onPay, onEditPayment,
+  expanded, onToggleHistory, history,
 }) {
   const isPresent = row.status === 'present';
   const isAbsent  = row.status === 'absent';
   const isPaid    = row.payment.isPaid;
 
   return (
+    <>
     <tr className="hover:bg-muted/20">
       <td className="px-3 py-2.5 text-muted-foreground">{index + 1}</td>
       <td className="px-3 py-2.5 font-bold">
-        {row.student.name}
+        <button
+          type="button"
+          onClick={() => onToggleHistory(row.student._id)}
+          aria-expanded={expanded}
+          title="عرض حضور الطالب في الحصص السابقة من الشهر"
+          className="inline-flex items-center gap-1 text-right font-bold hover:text-primary transition-colors"
+        >
+          {row.student.name}
+          {expanded ? <ChevronUp className="h-3.5 w-3.5 text-muted-foreground shrink-0" /> : <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />}
+        </button>
         {row.student.transferred && (
           <span
             className="mr-1.5 align-middle inline-block text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-200"
@@ -638,6 +702,16 @@ const AttendanceSheetRow = memo(function AttendanceSheetRow({
         </span>
       </td>
     </tr>
+    {expanded && (
+      <tr className="bg-muted/20">
+        <td colSpan={7} className="px-3 py-2.5">
+          <div className="sticky right-0 w-[calc(100vw-3.5rem)] max-w-full sm:w-auto">
+            <StudentMonthSummary history={history} studentId={row.student._id} />
+          </div>
+        </td>
+      </tr>
+    )}
+    </>
   );
 });
 
@@ -653,6 +727,11 @@ function SessionSheetView({ session, month, group, onBack }) {
   const [showAbsentOnly, setShowAbsentOnly] = useState(false);
   const [search,          setSearch]        = useState('');
 
+  // ملخص الحصص السابقة من نفس الشهر — بيتحمّل مرة واحدة فقط (لما المدرس يفتح
+  // أول طالب) ويتشارك بين كل الطلاب، وبيتصفّر لما الحصة تتغير.
+  const [expandedId, setExpandedId] = useState(null);
+  const [history,    setHistory]    = useState({ loaded: false, loading: false, error: false, sessions: [], records: {} });
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -666,6 +745,26 @@ function SessionSheetView({ session, month, group, onBack }) {
 
   // لما المدرس يفتح حصة تانية، نرجّع الفلتر والبحث للوضع الافتراضي (كل الطلاب)
   useEffect(() => { setShowAbsentOnly(false); setSearch(''); }, [session._id]);
+
+  useEffect(() => {
+    setExpandedId(null);
+    setHistory({ loaded: false, loading: false, error: false, sessions: [], records: {} });
+  }, [session._id]);
+
+  const loadHistory = useCallback(async () => {
+    setHistory(h => ({ ...h, loading: true, error: false }));
+    try {
+      const data = await sessionsAPI.getHistory(session._id);
+      setHistory({ loaded: true, loading: false, error: false, sessions: data.sessions || [], records: data.records || {} });
+    } catch {
+      setHistory(h => ({ ...h, loaded: false, loading: false, error: true }));
+    }
+  }, [session._id]);
+
+  const onToggleHistory = useCallback((studentId) => {
+    setExpandedId(prev => (prev === studentId ? null : studentId));
+    if (!history.loaded && !history.loading) loadHistory();
+  }, [history.loaded, history.loading, loadHistory]);
 
   const mark = useCallback(async (studentId, status) => {
     setSavingId(studentId);
@@ -862,6 +961,9 @@ function SessionSheetView({ session, month, group, onBack }) {
                     onPayAmountChange={onPayAmountChange}
                     onPay={handlePay}
                     onEditPayment={setEditPayment}
+                    expanded={expandedId === row.student._id}
+                    onToggleHistory={onToggleHistory}
+                    history={expandedId === row.student._id ? history : null}
                   />
                 ))}
               </tbody>
