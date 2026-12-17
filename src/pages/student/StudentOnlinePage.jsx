@@ -8,7 +8,7 @@ import {
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { useAuth } from '@/contexts/AuthContext.jsx';
-import api from '@/api/axios';
+import api, { postKeepalive } from '@/api/axios';
 import { accountAPI } from '@/api/services';
 import PDFViewer from '@/components/PDFViewer';
 import DownloadAppBanner from '@/components/DownloadAppBanner';
@@ -24,7 +24,11 @@ const YEAR_LABELS = {
 };
 
 const COMPLETION_THRESHOLD = 80;
-const HEARTBEAT_INTERVAL   = 15;
+// Seconds of watch-time between progress heartbeats. Was 15; 30 halves the
+// request volume (and the DB writes behind it). Accuracy is preserved because
+// progress is ALSO flushed immediately on pause / end / leaving the lesson /
+// closing the tab, and the server keeps the max value (no data is overwritten).
+const HEARTBEAT_INTERVAL   = 30;
 
 // ── Landscape-on-fullscreen helper ────────────────────────────────────────────
 // عند دخول وضع ملء الشاشة (سواء بزرار المشغّل بتاع يوتيوب أو زرار الفيديو
@@ -131,6 +135,22 @@ function YouTubePlayer({ videoUrl, lessonId, onProgress }) {
 
   useEffect(() => {
     if (!ytId) return;
+
+    // Sends the current progress, but only if something new happened since the
+    // last send (new watched seconds or a new play) — avoids empty duplicates.
+    const sendBeat = (viaKeepalive = false) => {
+      if (watched.current === lastSent.current && plays.current === 0) return;
+      const total = playerRef.current?.getDuration?.() || 0;
+      const pct   = total > 0 ? Math.min(Math.round((watched.current/total)*100), 100) : 0;
+      const body  = { watchDuration:watched.current, watchPercentage:pct, playCount:plays.current };
+      lastSent.current = watched.current;
+      plays.current = 0;
+      if (viaKeepalive) postKeepalive(`/lessons/${lessonId}/heartbeat`, body);
+      else api.post(`/lessons/${lessonId}/heartbeat`, body).catch(()=>{});
+    };
+    const onPageHide = () => sendBeat(true);
+    window.addEventListener('pagehide', onPageHide);
+
     const init = () => {
       if (!window.YT || !iframeRef.current) return;
       playerRef.current = new window.YT.Player(iframeRef.current, {
@@ -140,11 +160,13 @@ function YouTubePlayer({ videoUrl, lessonId, onProgress }) {
             setDuration(playerRef.current?.getDuration?.() || 0);
           },
           onStateChange: (e) => {
-            const playing = e.data === window.YT.PlayerState.PLAYING;
+            const PS = window.YT.PlayerState;
+            const playing = e.data === PS.PLAYING;
             setIsPlaying(playing);
             if (playing) {
               resetHideTimer();
               plays.current++;
+              clearInterval(timerRef.current); // never stack two counters
               timerRef.current = setInterval(() => {
                 watched.current++;
                 const total = playerRef.current?.getDuration?.() || 0;
@@ -154,19 +176,16 @@ function YouTubePlayer({ videoUrl, lessonId, onProgress }) {
                 const pct   = total > 0 ? Math.min(Math.round((watched.current/total)*100), 100) : 0;
                 onProgress(watched.current, pct);
                 if (watched.current - lastSent.current >= HEARTBEAT_INTERVAL) {
-                  lastSent.current = watched.current;
-                  api.post(`/lessons/${lessonId}/heartbeat`, { watchDuration:watched.current, watchPercentage:pct, playCount:plays.current }).catch(()=>{});
-                  plays.current = 0;
+                  sendBeat();
                 }
               }, 1000);
             } else {
               setShowBar(true);
               clearTimeout(hideTimerRef.current);
               clearInterval(timerRef.current);
-              const total = playerRef.current?.getDuration?.() || 0;
-              const pct   = total > 0 ? Math.min(Math.round((watched.current/total)*100), 100) : 0;
-              api.post(`/lessons/${lessonId}/heartbeat`, { watchDuration:watched.current, watchPercentage:pct, playCount:plays.current }).catch(()=>{});
-              plays.current = 0;
+              // Flush on pause / end only. Buffering, unstarted and cued are
+              // transient states that used to each fire a request of their own.
+              if (e.data === PS.PAUSED || e.data === PS.ENDED) sendBeat();
             }
           },
         },
@@ -174,7 +193,13 @@ function YouTubePlayer({ videoUrl, lessonId, onProgress }) {
     };
     if (window.YT?.Player) init();
     else { window.onYouTubeIframeAPIReady = init; if (!document.getElementById('yt-api')) { const s=document.createElement('script'); s.id='yt-api'; s.src='https://www.youtube.com/iframe_api'; document.head.appendChild(s); } }
-    return () => { clearInterval(timerRef.current); clearTimeout(hideTimerRef.current); playerRef.current?.destroy?.(); };
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      clearInterval(timerRef.current);
+      clearTimeout(hideTimerRef.current);
+      sendBeat();            // leaving the lesson: don't lose the unsent tail
+      playerRef.current?.destroy?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ytId, lessonId]); // BUGFIX: intentionally excludes onProgress/resetHideTimer — the parent
   // passes a new `handleProgress` function reference on every render (it isn't
@@ -344,24 +369,38 @@ function DirectVideoPlayer({ videoUrl, lessonId, onProgress }) {
   const lastSent  = useRef(0);
   const interval  = useRef(null);
 
-  const send = useCallback((pct) => {
-    api.post(`/lessons/${lessonId}/heartbeat`, { watchDuration:Math.round(watched.current), watchPercentage:Math.round(pct), playCount:0 }).catch(()=>{});
+  // Sends progress only if new watch-time exists since the last send.
+  const send = useCallback((pct, viaKeepalive = false) => {
+    if (Math.round(watched.current) === lastSent.current && pct < 100) return;
+    lastSent.current = Math.round(watched.current);
+    const body = { watchDuration:Math.round(watched.current), watchPercentage:Math.round(pct), playCount:0 };
+    if (viaKeepalive) postKeepalive(`/lessons/${lessonId}/heartbeat`, body);
+    else api.post(`/lessons/${lessonId}/heartbeat`, body).catch(()=>{});
   }, [lessonId]);
 
   useEffect(() => {
     const v = videoRef.current; if (!v) return;
+    const currentPct = () => (v.duration > 0 ? Math.min((v.currentTime/v.duration)*100, 100) : 0);
     const onPlay = () => {
+      clearInterval(interval.current); // never stack two counters
       interval.current = setInterval(() => {
         watched.current++;
         const pct = v.duration > 0 ? (v.currentTime/v.duration)*100 : 0;
         onProgress(watched.current, Math.min(pct,100));
-        if (watched.current - lastSent.current >= HEARTBEAT_INTERVAL) { lastSent.current=watched.current; send(pct); }
+        if (watched.current - lastSent.current >= HEARTBEAT_INTERVAL) { send(pct); }
       }, 1000);
     };
-    const onPause = () => { clearInterval(interval.current); const pct=v.duration>0?(v.currentTime/v.duration)*100:0; send(pct); };
+    const onPause = () => { clearInterval(interval.current); send(currentPct()); };
     const onEnded = () => { clearInterval(interval.current); send(100); onProgress(watched.current,100); };
+    const onPageHide = () => send(currentPct(), true);
     v.addEventListener('play',onPlay); v.addEventListener('pause',onPause); v.addEventListener('ended',onEnded);
-    return () => { clearInterval(interval.current); v.removeEventListener('play',onPlay); v.removeEventListener('pause',onPause); v.removeEventListener('ended',onEnded); };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      clearInterval(interval.current);
+      v.removeEventListener('play',onPlay); v.removeEventListener('pause',onPause); v.removeEventListener('ended',onEnded);
+      window.removeEventListener('pagehide', onPageHide);
+      send(currentPct()); // leaving the lesson: don't lose the unsent tail
+    };
   }, [lessonId, send]);
 
   // تفعيل وضع Landscape تلقائيًا عند دخول ملء الشاشة على الموبايل (لو مدعوم)
@@ -447,10 +486,13 @@ function LessonDetail({ lesson: initLesson, watchLog, onBack, onCompleted }) {
   const [completed,setCompleted]= useState(watchLog?.completed || false);
 
   useEffect(() => {
-    // Get full lesson details
-    api.get(`/student/lessons/${initLesson._id}`)
-       .then(r => { setLesson(r.data.data.lesson || initLesson); setLoading(false); })
-       .catch(() => { setLesson(initLesson); setLoading(false); });
+    // PERF: this used to call GET /student/lessons/:id — a route that does not
+    // exist on the backend — so every lesson open produced a 404 function
+    // invocation whose result was always discarded in favour of `initLesson`
+    // (the lesson list from GET /student/lessons already carries all items).
+    // Use the data we already have, without the wasted request.
+    setLesson(initLesson);
+    setLoading(false);
   }, [initLesson._id]);
 
   const handleProgress = (duration, pct) => {

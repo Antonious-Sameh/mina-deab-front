@@ -1,7 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { authAPI } from '@/api/services';
 import { loginWithPasskey as loginWithPasskeyRequest } from '@/lib/passkey';
-import { setAccessToken, clearAccessToken, refreshAccessToken } from '@/api/axios';
+import { setAccessToken, clearAccessToken, refreshAccessToken, refreshAccessTokenIfStale } from '@/api/axios';
 import { safeLocalStorage, safeSessionStorage } from '@/lib/safe-storage';
 
 const AuthContext = createContext(null);
@@ -50,6 +50,10 @@ export function AuthProvider({ children }) {
   const scheduleRefresh = useCallback(() => {
     if (refreshTimerRef.current) clearInterval(refreshTimerRef.current);
     refreshTimerRef.current = setInterval(async () => {
+      // A hidden tab doesn't need a fresh token; the visibility handler below
+      // refreshes it (if stale) the moment the user comes back. This stops
+      // forgotten background tabs from hitting /auth/refresh all day.
+      if (document.visibilityState === 'hidden') return;
       try {
         await refreshAccessToken();
       } catch (err) {
@@ -76,7 +80,10 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     const onVisible = () => {
       if (document.visibilityState !== 'visible') return;
-      refreshAccessToken().catch(() => {
+      // Only refresh if the token is actually getting old (> 10 of its 15
+      // minutes) — switching tabs/apps repeatedly must not call /auth/refresh
+      // every single time.
+      refreshAccessTokenIfStale().catch(() => {
         // Reactive 401 handling / next restore() will deal with genuine expiry;
         // a failed opportunistic refresh here shouldn't itself log anyone out.
       });
@@ -159,14 +166,8 @@ export function AuthProvider({ children }) {
     // once on a slow network). `mode` reflects the state as of a past
     // request, not necessarily now — a stale 'demo' value must never by
     // itself prevent a genuine login attempt from reaching the backend.
-    // ═══ TEMP DEBUG — Horion smart board login investigation — remove after diagnosis ═══
-    console.warn('[HORION_DEBUG][AuthContext] before authAPI.login()', { trimmed, mode, time: new Date().toISOString() });
-    // ═══════════════════════════════════════════════════════════════════════════════════
     try {
       const data = await authAPI.login(trimmed);
-      // ═══ TEMP DEBUG ═══
-      console.warn('[HORION_DEBUG][AuthContext] after authAPI.login() — SUCCESS', { time: new Date().toISOString() });
-      // ═══════════════════
       setAccessToken(data.accessToken);
       setUser(data.user);
       persistUser(data.user);
@@ -174,15 +175,6 @@ export function AuthProvider({ children }) {
       scheduleRefresh();
       return data.user;
     } catch (err) {
-      // ═══ TEMP DEBUG ═══
-      console.warn('[HORION_DEBUG][AuthContext] after authAPI.login() — FAILED', JSON.stringify({
-        time:       new Date().toISOString(),
-        message:    err?.message,
-        code:       err?.code,
-        hasResponse: !!err?.response,
-        status:     err?.response?.status,
-      }));
-      // ═══════════════════
       if (!isNetworkError(err)) throw err;
       // This specific login request itself failed as a network error →
       // fall through to demo mode.

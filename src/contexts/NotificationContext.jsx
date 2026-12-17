@@ -32,7 +32,7 @@ export function NotificationProvider({ children }) {
 
     const start = () => {
       clearInterval(intervalRef.current);
-      intervalRef.current = setInterval(fetchCount, 60_000); // poll every 60s
+      intervalRef.current = setInterval(fetchCount, 180_000); // poll every 3 min (was 60s) — unread badge doesn't need to be real-time
     };
     const stop = () => {
       clearInterval(intervalRef.current);

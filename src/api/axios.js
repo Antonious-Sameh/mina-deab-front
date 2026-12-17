@@ -20,30 +20,15 @@ const api = axios.create({
 // ── Token store (in-memory) ───────────────────────────────────────────────────
 let accessToken = null;
 
-export const setAccessToken   = (t) => { accessToken = t; };
+export const setAccessToken   = (t) => { accessToken = t; if (t) lastRefreshAt = Date.now(); };
 export const getAccessToken   = ()  => accessToken;
 export const clearAccessToken = ()  => { accessToken = null; };
 
 // ── Request interceptor ───────────────────────────────────────────────────────
 api.interceptors.request.use((config) => {
-  // ═══ TEMP DEBUG — Horion smart board login investigation — remove after diagnosis ═══
-  console.warn('[HORION_DEBUG][axios][request-interceptor]', JSON.stringify({
-    time:        new Date().toISOString(),
-    url:         config.url,
-    baseURL:     config.baseURL,
-    method:      config.method,
-    withCredentials: config.withCredentials,
-    hasAccessToken:  !!accessToken,
-  }));
-  // ═══════════════════════════════════════════════════════════════════════════════════
   if (accessToken) config.headers.Authorization = `Bearer ${accessToken}`;
   return config;
-}, (error) => {
-  // ═══ TEMP DEBUG ═══
-  console.warn('[HORION_DEBUG][axios][request-interceptor] ERROR before send', error?.message);
-  // ═══════════════════
-  return Promise.reject(error);
-});
+}, (error) => Promise.reject(error));
 
 // ── Shared refresh (single-flight) ──────────────────────────────────────────
 // Both the reactive 401-triggered refresh (below) and the proactive refresh
@@ -54,6 +39,7 @@ api.interceptors.request.use((config) => {
 let isRefreshing   = false;
 let queue          = [];
 let refreshPromise = null;
+let lastRefreshAt  = 0; // ms timestamp of the last SUCCESSFUL refresh in this tab
 
 const processQueue = (err, token = null) => {
   queue.forEach(p => err ? p.reject(err) : p.resolve(token));
@@ -74,6 +60,7 @@ export const refreshAccessToken = () => {
       const t = data.data?.accessToken;
       if (!t) throw new Error('No token in refresh response');
       setAccessToken(t);
+      lastRefreshAt = Date.now();
       processQueue(null, t);
       return t;
     })
@@ -98,27 +85,22 @@ export const refreshAccessToken = () => {
   return refreshPromise;
 };
 
+// Refresh only if the token we hold is older than `maxAgeMs` (access tokens
+// live 15 min). Used by the "tab became visible again" trigger so that merely
+// switching between tabs/apps doesn't hit /auth/refresh every single time.
+export const refreshAccessTokenIfStale = (maxAgeMs = 10 * 60 * 1000) => {
+  if (accessToken && Date.now() - lastRefreshAt < maxAgeMs) {
+    return Promise.resolve(accessToken);
+  }
+  return refreshAccessToken();
+};
+
 // ── Response interceptor: 401 → refresh → retry ───────────────────────────────
 api.interceptors.response.use(
   (res) => {
-    // ═══ TEMP DEBUG — Horion smart board login investigation — remove after diagnosis ═══
-    console.warn('[HORION_DEBUG][axios][response-interceptor] SUCCESS', JSON.stringify({
-      time: new Date().toISOString(), url: res.config?.url, status: res.status,
-    }));
-    // ═══════════════════════════════════════════════════════════════════════════════════
     return res;
   },
   async (err) => {
-    // ═══ TEMP DEBUG ═══
-    console.warn('[HORION_DEBUG][axios][response-interceptor] ERROR', JSON.stringify({
-      time:    new Date().toISOString(),
-      url:     err?.config?.url,
-      message: err?.message,
-      code:    err?.code,
-      hasResponse: !!err?.response,
-      status:  err?.response?.status,
-    }));
-    // ═══════════════════
     const orig = err.config;
 
     // ── Skip refresh logic for these cases ───────────────────────────────────
@@ -153,5 +135,21 @@ api.interceptors.response.use(
       return Promise.reject(refreshErr);
     }
   });
+
+// Fire-and-forget POST that survives the page being closed/hidden (used to
+// flush the last bit of video watch-time on pagehide). XHR/axios requests are
+// frequently cancelled by the browser during unload; fetch+keepalive is not.
+export const postKeepalive = (path, body) => {
+  try {
+    if (!accessToken) return;
+    fetch(`${BASE_URL}${path}`, {
+      method:      'POST',
+      keepalive:   true,
+      credentials: 'include',
+      headers:     { 'Content-Type': 'application/json', Authorization: `Bearer ${accessToken}` },
+      body:        JSON.stringify(body),
+    }).catch(() => {});
+  } catch { /* best effort */ }
+};
 
 export default api;
